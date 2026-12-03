@@ -28,8 +28,12 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+
+      - name: Install Android Rust target
+        run: |
+          rustup target add aarch64-linux-android
+          rustup target list --installed
+          rustc --print target-libdir --target aarch64-linux-android
 
       - name: Install Android SDK tools
         uses: android-actions/setup-android@v3
@@ -49,6 +53,7 @@ jobs:
         run: |
           rustc --version
           cargo --version
+          rustup target list --installed
           test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
 
       - name: Build AlphaCode
