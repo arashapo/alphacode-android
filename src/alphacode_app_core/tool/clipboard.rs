@@ -138,6 +138,10 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
         let _ = crate::alphacode_core::fs::set_permissions_owner_only(&path);
         Ok(())
     }
+    #[cfg(target_os = "android")]
+    {
+        anyhow::bail!("System clipboard access is unavailable in this Android build.");
+    }
     #[cfg(target_os = "windows")]
     {
         // Windows: use clip command
@@ -190,6 +194,10 @@ fn paste_from_clipboard() -> Result<(String, bool)> {
         let truncated = bytes.len() > MAX_CLIPBOARD_BYTES;
         bytes.truncate(MAX_CLIPBOARD_BYTES);
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    }
+    #[cfg(target_os = "android")]
+    {
+        anyhow::bail!("System clipboard access is unavailable in this Android build.");
     }
     #[cfg(target_os = "windows")]
     {
