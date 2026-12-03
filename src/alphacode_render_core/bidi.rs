@@ -236,12 +236,37 @@ pub fn detect_native_shaping_from(env: &TerminalShapingEnv<'_>) -> bool {
     false
 }
 
+/// Termux's Android terminal reports truecolor but does not reliably perform
+/// the shaping + bidi layout expected by Ratatui. Prefer the app's legacy
+/// presentation-form renderer there, unless the user explicitly overrides it.
+fn is_termux_environment(termux_version: Option<&str>, prefix: Option<&str>) -> bool {
+    termux_version.is_some_and(|value| !value.trim().is_empty())
+        || prefix.is_some_and(|value| value.starts_with("/data/data/com.termux/"))
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// Check if the current terminal supports native OpenType / DirectWrite Arabic shaping.
 pub fn terminal_supports_native_shaping() -> bool {
+    // Keep an explicit user choice authoritative; otherwise force legacy RTL
+    // shaping in Termux, where COLORTERM=truecolor incorrectly looks native.
+    if let Some(value) = non_empty_env("ALPHACODE_ARABIC_SHAPING") {
+        let value = value.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "standard" | "unicode" | "native" | "true" | "1" | "on" | "yes") {
+            return true;
+        }
+        if matches!(value.as_str(), "presentation" | "forms" | "legacy" | "false" | "0" | "off" | "no") {
+            return false;
+        }
+    }
+    if is_termux_environment(
+        non_empty_env("TERMUX_VERSION").as_deref(),
+        non_empty_env("PREFIX").as_deref(),
+    ) {
+        return false;
+    }
     let alphacode_arabic_shaping = non_empty_env("ALPHACODE_ARABIC_SHAPING");
     let wt_session = non_empty_env("WT_SESSION");
     let conemu_pid = non_empty_env("ConEmuPID");
@@ -1896,6 +1921,14 @@ mod tests {
         let prepared = prepare_rtl_text(text);
         // The digits '2026' should remain in '2026' order, NOT '6202'
         assert!(prepared.contains("2026"));
+    }
+
+    #[test]
+    fn termux_is_treated_as_legacy_even_when_it_reports_truecolor() {
+        assert!(is_termux_environment(Some("0.118"), Some("/data/data/com.termux/files/usr")));
+        assert!(is_termux_environment(None, Some("/data/data/com.termux/files/usr")));
+        assert!(!is_termux_environment(None, Some("/usr")));
+        assert!(!is_termux_environment(Some(""), Some("/usr")));
     }
 
     #[test]
