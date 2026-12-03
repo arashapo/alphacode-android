@@ -428,7 +428,7 @@ pub(super) fn copy_to_clipboard_status(text: &str) -> ClipboardWriteResult {
         // selection), then arboard, and only then OSC 52 for genuinely
         // headless/remote sessions (SSH, Docker, tmux) where the native paths
         // fail fast for lack of a display server.
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
         {
             if clipboard_helper::copy_via_clipboard_helper("wl-copy", &[], text) {
                 return ClipboardWriteResult::Copied;
@@ -459,6 +459,12 @@ pub(super) fn copy_to_clipboard_status(text: &str) -> ClipboardWriteResult {
             {
                 return ClipboardWriteResult::Copied;
             }
+            terminal_clipboard_result(copy_to_clipboard_osc52(text))
+        }
+
+        // Android/Termux has no desktop clipboard backend; use terminal OSC 52.
+        #[cfg(target_os = "android")]
+        {
             terminal_clipboard_result(copy_to_clipboard_osc52(text))
         }
     }
@@ -878,7 +884,8 @@ pub(super) fn clipboard_image() -> Option<(String, String)> {
         }
     }
 
-    // Fallback: arboard (works on X11/XWayland and macOS via NSPasteboard)
+    // Desktop-only fallback: arboard has no Android backend.
+    #[cfg(not(target_os = "android"))]
     if let Ok(mut clipboard) = arboard::Clipboard::new()
         && let Ok(img) = clipboard.get_image()
         && let Some(png_data) = encode_rgba_as_png(img.width, img.height, &img.bytes)
