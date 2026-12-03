@@ -311,6 +311,7 @@ where
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn read_clipboard_text() -> Option<String> {
     let text = arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_text())
@@ -326,6 +327,12 @@ fn read_clipboard_text() -> Option<String> {
     }
 
     text
+}
+
+#[cfg(target_os = "android")]
+fn read_clipboard_text() -> Option<String> {
+    // Termux has no desktop clipboard API. Pasting is handled by terminal input.
+    None
 }
 
 #[cfg(target_os = "linux")]
