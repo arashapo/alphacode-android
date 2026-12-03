@@ -146,7 +146,6 @@ resvg = "0.46"
 usvg = "0.46"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 mdwright-latex = "0.1.3"
-arboard = { version = "3", features = ["wayland-data-control"] }
 
 # Optional integrations
 # The alpha pin is required by the current notify_email implementation
@@ -399,3 +398,7 @@ debug = "line-tables-only"
 # harness object gets too large. Non-incremental test linking succeeds.
 # Dev builds keep incremental=true for speed; tests must link reliably.
 incremental = false
+
+# The desktop clipboard crate has no Android backend. Termux uses terminal clipboard escape sequences instead.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
