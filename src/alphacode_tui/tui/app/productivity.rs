@@ -100,6 +100,7 @@ impl App {
 ///
 /// On Wayland we use `wl-copy -t image/png`; otherwise fall back to `xclip`,
 /// then arboard (which expects raw RGBA, so we decode the PNG for it).
+#[cfg(not(target_os = "android"))]
 fn copy_image_to_clipboard(path: &Path, png: &[u8]) -> bool {
     // Wayland: wl-copy from a file is most reliable.
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && copy_image_wl(png) {
@@ -113,6 +114,62 @@ fn copy_image_to_clipboard(path: &Path, png: &[u8]) -> bool {
 
     // Cross-platform fallback via arboard (needs decoded RGBA pixels).
     copy_image_arboard(png)
+}
+
+#[cfg(target_os = "android")]
+fn copy_image_to_clipboard(_path: &Path, _png: &[u8]) -> bool {
+    // Android/Termux has no desktop image clipboard integration.
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+fn copy_image_wl(png: &[u8]) -> bool {
+    let child = std::process::Command::new("wl-copy")
+        .arg("-t")
+        .arg("image/png")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    if let Some(stdin) = child.stdin.as_mut()
+        && stdin.write_all(png).is_ok()
+    {
+        drop(child.stdin.take());
+        return child.wait().map(|s| s.success()).unwrap_or(true);
+    }
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+fn copy_image_xclip(path: &Path) -> bool {
+    std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "image/png", "-i"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn copy_image_arboard(png: &[u8]) -> bool {
+    let Ok(decoded) = image::load_from_memory(png) else {
+        return false;
+    };
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let img = arboard::ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+    };
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.set_image(img))
+        .is_ok()
 }
 
 fn copy_image_wl(png: &[u8]) -> bool {
