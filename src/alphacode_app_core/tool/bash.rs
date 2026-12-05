@@ -1324,6 +1324,7 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 
 #[cfg(test)]
 mod utf8_truncation_tests {
+    use super::AbortOnDrop;
     #[cfg(any(windows, unix))]
     use super::build_shell_command;
     use super::{
@@ -1332,13 +1333,12 @@ mod utf8_truncation_tests {
         auto_background_idle, command_is_server_lifetime, read_stream_capped_tracked,
         truncate_middle,
     };
-    use super::AbortOnDrop;
     use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
     #[cfg(windows)]
     use super::{ProcessTreeKillGuard, TokioCommand};
+    use serde_json::json;
     #[cfg(windows)]
     use std::process::Stdio;
-    use serde_json::json;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
