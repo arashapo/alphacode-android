@@ -1332,7 +1332,11 @@ mod utf8_truncation_tests {
         auto_background_idle, command_is_server_lifetime, read_stream_capped_tracked,
         truncate_middle,
     };
-    use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
+    use super::{AbortOnDrop, BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
+    #[cfg(windows)]
+    use super::{ProcessTreeKillGuard, TokioCommand};
+    #[cfg(windows)]
+    use std::process::Stdio;
     use serde_json::json;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -2364,10 +2368,10 @@ impl BashTool {
         let live_output = Arc::new(std::sync::Mutex::new(String::new()));
         let live_output_for_work = Arc::clone(&live_output);
 
-    // Run the command (read stdout/stderr, service stdin, wait for exit) in a
-    // dedicated task so that, if it exceeds the foreground timeout, we can hand
-    // the still-running task off to the background manager instead of killing it.
-    let mut work_handle = AbortOnDrop::new(tokio::spawn(async move {
+        // Run the command (read stdout/stderr, service stdin, wait for exit) in a
+        // dedicated task so that, if it exceeds the foreground timeout, we can hand
+        // the still-running task off to the background manager instead of killing it.
+        let mut work_handle = AbortOnDrop::new(tokio::spawn(async move {
             #[cfg(windows)]
             let mut process_tree_guard = ProcessTreeKillGuard::new(child.id());
             let live_output_stdout = Arc::clone(&live_output_for_work);
@@ -2416,8 +2420,7 @@ impl BashTool {
                                 request_counter += 1;
                                 let request_id =
                                     format!("stdin-{}-{}", tool_call_id, request_counter);
-                                let (response_tx, response_rx) =
-                                    tokio::sync::oneshot::channel();
+                                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
                                 let request = StdinInputRequest {
                                     request_id,
@@ -2442,8 +2445,7 @@ impl BashTool {
                                         } else {
                                             format!("{}\n", input)
                                         };
-                                        if stdin_pipe.write_all(line.as_bytes()).await.is_err()
-                                        {
+                                        if stdin_pipe.write_all(line.as_bytes()).await.is_err() {
                                             break;
                                         }
                                         if stdin_pipe.flush().await.is_err() {
@@ -2455,10 +2457,8 @@ impl BashTool {
 
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             } else {
-                                tokio::time::sleep(Duration::from_millis(
-                                    STDIN_POLL_INTERVAL_MS,
-                                ))
-                                .await;
+                                tokio::time::sleep(Duration::from_millis(STDIN_POLL_INTERVAL_MS))
+                                    .await;
                             }
                         }
                     }
@@ -2512,10 +2512,10 @@ impl BashTool {
                      file) would not appear here. This is not evidence the step succeeded.]",
                 );
             }
-                Ok(ToolOutput::new(output)
-                    .with_title(title_for_work)
-                    .with_metadata(json!({"process_exit_code": status.code()})))
-            }));
+            Ok(ToolOutput::new(output)
+                .with_title(title_for_work)
+                .with_metadata(json!({"process_exit_code": status.code()})))
+        }));
 
         let started = Instant::now();
         // True when the supervisor handed the command off because it went
