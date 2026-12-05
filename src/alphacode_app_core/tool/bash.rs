@@ -884,6 +884,68 @@ fn configure_tool_scratch(command: &mut TokioCommand) {
     }
 }
 
+/// Abort a spawned task when its owner is cancelled or dropped. A plain
+/// `JoinHandle` detaches its task on drop, which is not what foreground shell
+/// execution wants: the shell must not outlive the cancelled tool call.
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+        self.handle
+            .as_mut()
+            .expect("task handle already transferred")
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
+
+    fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+        self.handle.take().expect("task handle already transferred")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[cfg(windows)]
+struct ProcessTreeKillGuard {
+    pid: Option<u32>,
+}
+
+#[cfg(windows)]
+impl ProcessTreeKillGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeKillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 9);
+        }
+    }
+}
+
 #[cfg(unix)]
 struct ProcessGroupKillGuard {
     pid: Option<u32>,
@@ -1262,6 +1324,7 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 
 #[cfg(test)]
 mod utf8_truncation_tests {
+    use super::AbortOnDrop;
     #[cfg(any(windows, unix))]
     use super::build_shell_command;
     use super::{
@@ -1271,7 +1334,11 @@ mod utf8_truncation_tests {
         truncate_middle,
     };
     use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
+    #[cfg(windows)]
+    use super::{ProcessTreeKillGuard, TokioCommand};
     use serde_json::json;
+    #[cfg(windows)]
+    use std::process::Stdio;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -1419,6 +1486,42 @@ mod utf8_truncation_tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_aborts_the_owned_task() {
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let _ = finished_tx.send(());
+        });
+        drop(AbortOnDrop::new(task));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut finished_rx)
+                .await
+                .expect("aborted task should close its sender")
+                .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_process_tree_guard_terminates_foreground_shell() {
+        let mut child = TokioCommand::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Windows command fixture");
+        let guard = ProcessTreeKillGuard::new(child.id());
+        drop(guard);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("taskkill should stop the command promptly")
+            .expect("wait for terminated command");
+        assert!(!status.success(), "terminated command must not succeed");
     }
 
     #[cfg(windows)]
@@ -2269,152 +2372,151 @@ impl BashTool {
         // Run the command (read stdout/stderr, service stdin, wait for exit) in a
         // dedicated task so that, if it exceeds the foreground timeout, we can hand
         // the still-running task off to the background manager instead of killing it.
-        let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> =
-            tokio::spawn(async move {
-                let live_output_stdout = Arc::clone(&live_output_for_work);
-                let live_output_stderr = Arc::clone(&live_output_for_work);
-                let stdout_task = tokio::spawn(async move {
-                    let mut buf = String::new();
-                    if let Some(mut out) = stdout_handle {
-                        buf = read_stream_capped_tracked(
-                            &mut out,
-                            MAX_CAPTURED_STREAM_BYTES,
-                            activity_for_stdout,
-                            Some(live_output_stdout),
-                        )
-                        .await;
-                    }
-                    buf
-                });
+        let mut work_handle = AbortOnDrop::new(tokio::spawn(async move {
+            #[cfg(windows)]
+            let mut process_tree_guard = ProcessTreeKillGuard::new(child.id());
+            let live_output_stdout = Arc::clone(&live_output_for_work);
+            let live_output_stderr = Arc::clone(&live_output_for_work);
+            let stdout_task = tokio::spawn(async move {
+                let mut buf = String::new();
+                if let Some(mut out) = stdout_handle {
+                    buf = read_stream_capped_tracked(
+                        &mut out,
+                        MAX_CAPTURED_STREAM_BYTES,
+                        activity_for_stdout,
+                        Some(live_output_stdout),
+                    )
+                    .await;
+                }
+                buf
+            });
 
-                let stderr_task = tokio::spawn(async move {
-                    let mut buf = String::new();
-                    if let Some(mut err) = stderr_handle {
-                        buf = read_stream_capped_tracked(
-                            &mut err,
-                            MAX_CAPTURED_STREAM_BYTES,
-                            activity_for_stderr,
-                            Some(live_output_stderr),
-                        )
-                        .await;
-                    }
-                    buf
-                });
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = String::new();
+                if let Some(mut err) = stderr_handle {
+                    buf = read_stream_capped_tracked(
+                        &mut err,
+                        MAX_CAPTURED_STREAM_BYTES,
+                        activity_for_stderr,
+                        Some(live_output_stderr),
+                    )
+                    .await;
+                }
+                buf
+            });
 
-                let stdin_task = if has_stdin_channel {
-                    Some(tokio::spawn(async move {
-                        if let (Some(mut stdin_pipe), Some(stdin_tx)) = (stdin_handle, stdin_tx) {
-                            tokio::time::sleep(Duration::from_millis(STDIN_INITIAL_DELAY_MS)).await;
+            let stdin_task = if has_stdin_channel {
+                Some(AbortOnDrop::new(tokio::spawn(async move {
+                    if let (Some(mut stdin_pipe), Some(stdin_tx)) = (stdin_handle, stdin_tx) {
+                        tokio::time::sleep(Duration::from_millis(STDIN_INITIAL_DELAY_MS)).await;
 
-                            let mut request_counter = 0u32;
-                            loop {
-                                #[cfg(target_os = "linux")]
-                                let state = stdin_detect::linux::check_process_tree(child_pid);
-                                #[cfg(not(target_os = "linux"))]
-                                let state = stdin_detect::is_waiting_for_stdin(child_pid);
+                        let mut request_counter = 0u32;
+                        loop {
+                            #[cfg(target_os = "linux")]
+                            let state = stdin_detect::linux::check_process_tree(child_pid);
+                            #[cfg(not(target_os = "linux"))]
+                            let state = stdin_detect::is_waiting_for_stdin(child_pid);
 
-                                if state == StdinState::Reading {
-                                    request_counter += 1;
-                                    let request_id =
-                                        format!("stdin-{}-{}", tool_call_id, request_counter);
-                                    let (response_tx, response_rx) =
-                                        tokio::sync::oneshot::channel();
+                            if state == StdinState::Reading {
+                                request_counter += 1;
+                                let request_id =
+                                    format!("stdin-{}-{}", tool_call_id, request_counter);
+                                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-                                    let request = StdinInputRequest {
-                                        request_id,
-                                        prompt: String::new(),
-                                        is_password: false,
-                                        response_tx,
-                                    };
+                                let request = StdinInputRequest {
+                                    request_id,
+                                    prompt: String::new(),
+                                    is_password: false,
+                                    response_tx,
+                                };
 
-                                    awaiting_input_for_work.store(true, Ordering::Relaxed);
-                                    if stdin_tx.send(request).is_err() {
-                                        awaiting_input_for_work.store(false, Ordering::Relaxed);
-                                        break;
-                                    }
-
-                                    let response = response_rx.await;
-                                    activity_for_input.record();
+                                awaiting_input_for_work.store(true, Ordering::Relaxed);
+                                if stdin_tx.send(request).is_err() {
                                     awaiting_input_for_work.store(false, Ordering::Relaxed);
-                                    match response {
-                                        Ok(input) => {
-                                            let line = if input.ends_with('\n') {
-                                                input
-                                            } else {
-                                                format!("{}\n", input)
-                                            };
-                                            if stdin_pipe.write_all(line.as_bytes()).await.is_err()
-                                            {
-                                                break;
-                                            }
-                                            if stdin_pipe.flush().await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => break,
-                                    }
-
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                } else {
-                                    tokio::time::sleep(Duration::from_millis(
-                                        STDIN_POLL_INTERVAL_MS,
-                                    ))
-                                    .await;
+                                    break;
                                 }
+
+                                let response = response_rx.await;
+                                activity_for_input.record();
+                                awaiting_input_for_work.store(false, Ordering::Relaxed);
+                                match response {
+                                    Ok(input) => {
+                                        let line = if input.ends_with('\n') {
+                                            input
+                                        } else {
+                                            format!("{}\n", input)
+                                        };
+                                        if stdin_pipe.write_all(line.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                        if stdin_pipe.flush().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(STDIN_POLL_INTERVAL_MS))
+                                    .await;
                             }
                         }
-                    }))
-                } else {
-                    drop(stdin_handle);
-                    None
-                };
-
-                let status = child.wait().await?;
-
-                if let Some(task) = stdin_task {
-                    task.abort();
-                }
-
-                let stdout = stdout_task.await.unwrap_or_else(|e| {
-                    crate::logging::warn(&format!("stdout reader task failed: {e}"));
-                    String::new()
-                });
-                let stderr = stderr_task.await.unwrap_or_else(|e| {
-                    crate::logging::warn(&format!("stderr reader task failed: {e}"));
-                    String::new()
-                });
-
-                let mut output = String::new();
-                if !stdout.is_empty() {
-                    output.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !output.is_empty() {
-                        output.push_str("\n\nstderr:\n");
                     }
-                    output.push_str(&stderr);
-                }
-                let mut output = format_command_output(output, status.code());
-                // A piped command that produced nothing is not verification.
-                // `pipefail` covers the POSIX shells, but the cmd.exe fallback
-                // has no equivalent, so say plainly that the status describes
-                // only the last stage. Without this, an empty `ok` read as
-                // confirmed success while the upstream step may have failed.
-                if pipeline_success_is_unverified(
-                    &command_for_report,
-                    output.trim() == "ok",
-                    status.code(),
-                ) {
-                    output.push_str(
-                        "\n\n[no output from a pipeline: the exit status describes only the last \
-                         command, so an upstream failure (connection refused, no match, missing \
-                         file) would not appear here. This is not evidence the step succeeded.]",
-                    );
-                }
-                Ok(ToolOutput::new(output)
-                    .with_title(title_for_work)
-                    .with_metadata(json!({"process_exit_code": status.code()})))
+                })))
+            } else {
+                drop(stdin_handle);
+                None
+            };
+
+            let status = child.wait().await?;
+            #[cfg(windows)]
+            process_tree_guard.disarm();
+
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
+
+            let stdout = stdout_task.await.unwrap_or_else(|e| {
+                crate::logging::warn(&format!("stdout reader task failed: {e}"));
+                String::new()
             });
+            let stderr = stderr_task.await.unwrap_or_else(|e| {
+                crate::logging::warn(&format!("stderr reader task failed: {e}"));
+                String::new()
+            });
+
+            let mut output = String::new();
+            if !stdout.is_empty() {
+                output.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !output.is_empty() {
+                    output.push_str("\n\nstderr:\n");
+                }
+                output.push_str(&stderr);
+            }
+            let mut output = format_command_output(output, status.code());
+            // A piped command that produced nothing is not verification.
+            // `pipefail` covers the POSIX shells, but the cmd.exe fallback
+            // has no equivalent, so say plainly that the status describes
+            // only the last stage. Without this, an empty `ok` read as
+            // confirmed success while the upstream step may have failed.
+            if pipeline_success_is_unverified(
+                &command_for_report,
+                output.trim() == "ok",
+                status.code(),
+            ) {
+                output.push_str(
+                    "\n\n[no output from a pipeline: the exit status describes only the last \
+                     command, so an upstream failure (connection refused, no match, missing \
+                     file) would not appear here. This is not evidence the step succeeded.]",
+                );
+            }
+            Ok(ToolOutput::new(output)
+                .with_title(title_for_work)
+                .with_metadata(json!({"process_exit_code": status.code()})))
+        }));
 
         let started = Instant::now();
         // True when the supervisor handed the command off because it went
@@ -2435,7 +2537,7 @@ impl BashTool {
                 } else {
                     remaining.min(poll)
                 };
-                match tokio::time::timeout(slice, &mut work_handle).await {
+                match tokio::time::timeout(slice, work_handle.handle_mut()).await {
                     Ok(join_result) => {
                         return match join_result {
                             Ok(Ok(output)) => Ok(output),
@@ -2474,7 +2576,7 @@ impl BashTool {
                     params.notify,
                     automatic_background_wake(params.wake, ctx.execution_mode),
                 ),
-                work_handle,
+                work_handle.into_inner(),
                 Some(live_output),
             )
             .await;
