@@ -1332,7 +1332,8 @@ mod utf8_truncation_tests {
         auto_background_idle, command_is_server_lifetime, read_stream_capped_tracked,
         truncate_middle,
     };
-    use super::{AbortOnDrop, BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
+    use super::AbortOnDrop;
+    use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
     #[cfg(windows)]
     use super::{ProcessTreeKillGuard, TokioCommand};
     #[cfg(windows)]
