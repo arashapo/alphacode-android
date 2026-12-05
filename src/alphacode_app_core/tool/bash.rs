@@ -884,6 +884,64 @@ fn configure_tool_scratch(command: &mut TokioCommand) {
     }
 }
 
+/// Abort a spawned task when its owner is cancelled or dropped. A plain
+/// `JoinHandle` detaches its task on drop, which is not what foreground shell
+/// execution wants: the shell must not outlive the cancelled tool call.
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self { handle: Some(handle) }
+    }
+
+    fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+        self.handle.as_mut().expect("task handle already transferred")
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
+
+    fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+        self.handle.take().expect("task handle already transferred")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[cfg(windows)]
+struct ProcessTreeKillGuard {
+    pid: Option<u32>,
+}
+
+#[cfg(windows)]
+impl ProcessTreeKillGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeKillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 9);
+        }
+    }
+}
+
 #[cfg(unix)]
 struct ProcessGroupKillGuard {
     pid: Option<u32>,
@@ -1419,6 +1477,42 @@ mod utf8_truncation_tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_aborts_the_owned_task() {
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let _ = finished_tx.send(());
+        });
+        drop(AbortOnDrop::new(task));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut finished_rx)
+                .await
+                .expect("aborted task should close its sender")
+                .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_process_tree_guard_terminates_foreground_shell() {
+        let mut child = TokioCommand::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Windows command fixture");
+        let guard = ProcessTreeKillGuard::new(child.id());
+        drop(guard);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("taskkill should stop the command promptly")
+            .expect("wait for terminated command");
+        assert!(!status.success(), "terminated command must not succeed");
     }
 
     #[cfg(windows)]
@@ -2269,8 +2363,9 @@ impl BashTool {
         // Run the command (read stdout/stderr, service stdin, wait for exit) in a
         // dedicated task so that, if it exceeds the foreground timeout, we can hand
         // the still-running task off to the background manager instead of killing it.
-        let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> =
-            tokio::spawn(async move {
+        let mut work_handle = AbortOnDrop::new(tokio::spawn(async move {
+                #[cfg(windows)]
+                let mut process_tree_guard = ProcessTreeKillGuard::new(child.id());
                 let live_output_stdout = Arc::clone(&live_output_for_work);
                 let live_output_stderr = Arc::clone(&live_output_for_work);
                 let stdout_task = tokio::spawn(async move {
@@ -2302,7 +2397,7 @@ impl BashTool {
                 });
 
                 let stdin_task = if has_stdin_channel {
-                    Some(tokio::spawn(async move {
+                    Some(AbortOnDrop::new(tokio::spawn(async move {
                         if let (Some(mut stdin_pipe), Some(stdin_tx)) = (stdin_handle, stdin_tx) {
                             tokio::time::sleep(Duration::from_millis(STDIN_INITIAL_DELAY_MS)).await;
 
@@ -2363,13 +2458,15 @@ impl BashTool {
                                 }
                             }
                         }
-                    }))
+                    })))
                 } else {
                     drop(stdin_handle);
                     None
                 };
 
                 let status = child.wait().await?;
+                #[cfg(windows)]
+                process_tree_guard.disarm();
 
                 if let Some(task) = stdin_task {
                     task.abort();
@@ -2414,7 +2511,7 @@ impl BashTool {
                 Ok(ToolOutput::new(output)
                     .with_title(title_for_work)
                     .with_metadata(json!({"process_exit_code": status.code()})))
-            });
+            }));
 
         let started = Instant::now();
         // True when the supervisor handed the command off because it went
@@ -2435,7 +2532,7 @@ impl BashTool {
                 } else {
                     remaining.min(poll)
                 };
-                match tokio::time::timeout(slice, &mut work_handle).await {
+                match tokio::time::timeout(slice, work_handle.handle_mut()).await {
                     Ok(join_result) => {
                         return match join_result {
                             Ok(Ok(output)) => Ok(output),
@@ -2474,7 +2571,7 @@ impl BashTool {
                     params.notify,
                     automatic_background_wake(params.wake, ctx.execution_mode),
                 ),
-                work_handle,
+                work_handle.into_inner(),
                 Some(live_output),
             )
             .await;
