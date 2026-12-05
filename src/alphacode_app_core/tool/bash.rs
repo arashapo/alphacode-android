@@ -2576,7 +2576,7 @@ impl BashTool {
         // this guard kills the entire detached process group. Background
         // hand-offs and reload persistence explicitly disarm it below.
         #[cfg(unix)]
-        let mut process_group_guard = ProcessGroupKillGuard::new(pid);
+        let mut process_group_guard = ProcessGroupKillGuard::new(Some(pid));
         let shutdown_signal = ctx.graceful_shutdown_signal.clone();
         // Same automatic hand-off as the piped path, driven by output-file
         // growth instead of pipe activity.
