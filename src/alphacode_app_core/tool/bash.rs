@@ -2571,6 +2571,12 @@ impl BashTool {
 
         let mut child = crate::platform::spawn_detached(&mut cmd)?;
         let pid = child.id();
+        // Unlike a server reload, a user cancellation must not leave this
+        // detached foreground command running. If the tool future is aborted,
+        // this guard kills the entire detached process group. Background
+        // hand-offs and reload persistence explicitly disarm it below.
+        #[cfg(unix)]
+        let mut process_group_guard = ProcessGroupKillGuard::new(Some(pid));
         let shutdown_signal = ctx.graceful_shutdown_signal.clone();
         // Same automatic hand-off as the piped path, driven by output-file
         // growth instead of pipe activity.
@@ -2585,6 +2591,8 @@ impl BashTool {
 
         loop {
             if let Some(status) = child.try_wait()? {
+                #[cfg(unix)]
+                process_group_guard.disarm();
                 // Cap the read for the same reason as the foreground path: the
                 // file can hold arbitrarily much output from a command that ran
                 // for the whole timeout, and `format_command_output` truncates
@@ -2629,6 +2637,8 @@ impl BashTool {
                             automatic_background_wake(params.wake, ctx.execution_mode),
                         )
                         .await;
+                    #[cfg(unix)]
+                    process_group_guard.disarm();
                     let output = auto_background_output(
                         &info.task_id,
                         &display_name,
@@ -2671,6 +2681,8 @@ impl BashTool {
                         automatic_background_wake(params.wake, ctx.execution_mode),
                     )
                     .await;
+                #[cfg(unix)]
+                process_group_guard.disarm();
 
                 let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 let output = format!(
@@ -2728,6 +2740,11 @@ impl BashTool {
                         automatic_background_wake(params.wake, ctx.execution_mode),
                     )
                     .await;
+                // Preserve the command only when the server is actually
+                // reloading. On a user Stop, the tool future is aborted and
+                // the armed process-group guard kills the command.
+                #[cfg(unix)]
+                process_group_guard.disarm();
                 let output = format!(
                     "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\nUse `bg` with action=\"wait\" and task_id=\"{}\" after reload to wait for completion or the next progress checkpoint.",
                     info.task_id,
