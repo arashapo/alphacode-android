@@ -6,7 +6,10 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+// State transactions may include durable filesystem writes. On slower Windows
+// runners and disks, concurrent managers can legitimately need longer than a
+// short interactive lock timeout to serialize a batch of updates.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 
 /// Lock a stable sidecar, not STATE.json: atomic replacement changes the state
